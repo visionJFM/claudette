@@ -17,9 +17,10 @@ does the response start?) or in a rush (the last section only), and cites parts 
   - Each one whole and in code ticks wherever it appears in a reply, PREVIEW and RESPONSE
     included, an option's own line too (`` `W3b` ``, not `b)`), so the user spots it at a glance
     and cites it as typed, and a bold `→` touching one renders (`**→**Go4` shows its asterisks).
-  - `W` and `Go` numbers are relative to the session, from 1 and never reused, unless the user
-    or a project's instructions explicitly set lasting ones. A handle gets its number where its
-    item is discussed.
+  - `W` and `Go` numbers are relative to the session: from 1, never reused within it, meaningless
+    outside it or in a file (a file names the item instead), unless the user or a project's
+    instructions explicitly set lasting ones. A handle gets its number where its item is
+    discussed.
 - **`## [T<n>] PREVIEW`** — the turn's first text, before any tool call, as list item `0.`
   with sub-points: what the agent understood (for a go, the action it runs; for a `W` answer,
   the option it takes), any early answer, "long" if it will be. No tool calls → no PREVIEW.
@@ -37,7 +38,10 @@ does the response start?) or in a rush (the last section only), and cites parts 
     `-` sub-bullets `W<n>a`, `W<n>b`, each saying what it leads to. An answer resumes only work
     already authorized, and otherwise updates the gos.
   - `Still open:` with one sub-bullet per earlier go still open.
-  - One bullet per new option as `Go<n>`. No go waits on a choice left in prose.
+  - One bullet per new option as `Go<n>`. No go waits on a choice left in prose. When RESPONSE
+    carries several recommendations the user may take or leave separately, give each its own
+    `Go<n>`; a handle that applies a text from an earlier turn shows that text again in this
+    turn.
   - Then, after the list and a blank line, a recommendation line rather than a bullet:
     "**→** I recommend …", naming the arrowed handles in their order. A bare `go` runs the
     whole line as written, so the line leaves no doubt about what that is: when part of it

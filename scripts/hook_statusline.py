@@ -21,6 +21,102 @@ for _s in (sys.stdin, sys.stdout):
 
 data = json.load(sys.stdin)
 
+# --- One render per session at a time (CLAUDETTE_DESIGN.md "Console windows
+# and one render per session"). A render spawns ~15 git processes; on a saturated machine it outlasts
+# the next redraw request, renders pile up, their git calls hit the 10 s timeout
+# and each kill spawns taskkill. While this session's previous render still holds
+# `logs/sessions/<id>.render`, repaint its last output and leave. A lock older
+# than RENDER_STALE_S belongs to a render that was killed; it is taken over.
+RENDER_STALE_S = 30
+_render_lock = None
+
+
+def _pid_alive(pid):
+    """True unless `pid` is known gone. Owners died without releasing (observed
+    2026-11-27; cause not proven), and waiting out
+    RENDER_STALE_S would freeze the line. Never os.kill on Windows: it terminates."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True   # empty: its owner is between create and write; age decides
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return False
+            code = ctypes.c_ulong()
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            k32.CloseHandle(h)
+            return not ok or code.value == 259        # STILL_ACTIVE
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except Exception:
+        return True
+    return True
+_sid0 = data.get("session_id", "") if isinstance(data, dict) else ""
+if _sid0:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import paths as _paths0
+        _sdir0 = _paths0.USAGE_SESSIONS
+        _lk = os.path.join(_sdir0, _sid0 + ".render")
+        try:
+            _busy = time.time() - os.path.getmtime(_lk) < RENDER_STALE_S
+            if _busy:
+                with open(_lk, encoding="utf-8") as _f2:
+                    _busy = _pid_alive(_f2.read().strip())
+        except OSError:
+            _busy = False
+        if not _busy:
+            os.makedirs(_sdir0, exist_ok=True)
+            try:
+                os.remove(_lk)          # stale: its render was killed
+            except OSError:
+                pass
+            try:
+                _fd = os.open(_lk, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(_fd, str(os.getpid()).encode())
+                os.close(_fd)
+                _render_lock = _lk
+            except FileExistsError:
+                _busy = True            # another render of this session won the race
+        if _busy:
+            try:
+                with open(os.path.join(_sdir0, _sid0 + ".json"), encoding="utf-8") as _f0:
+                    _last = json.load(_f0).get("output")
+            except Exception:
+                _last = None
+            if isinstance(_last, str) and _last:
+                sys.stdout.write(_last)
+                sys.stdout.flush()
+                os._exit(0)
+            # nothing to repaint yet (first render): render anyway
+    except Exception:
+        pass
+
+
+def _release_render_lock():
+    """Called right BEFORE the line is written, not at exit: with an atexit
+    handler every lock outlived its render (observed 2026-11-27; most likely
+    Claude Code ends the process once it has the line), freezing the line for
+    RENDER_STALE_S. Only our own lock: a render slower than RENDER_STALE_S had
+    it taken over, and removing the new owner's would let a third render start."""
+    if not _render_lock:
+        return
+    try:
+        with open(_render_lock, encoding="utf-8") as _f1:
+            if _f1.read().strip() != str(os.getpid()):
+                return
+        os.remove(_render_lock)
+    except OSError:
+        pass
+
 # Extract values
 cwd = data.get("workspace", {}).get("current_dir", "")
 model = data.get("model", {}).get("display_name", "")
@@ -193,7 +289,9 @@ def _local_state(repo):
         r = subprocess.run(["git", "-C", repo, "status", "--porcelain=v1", "-b"],
                            capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=5,
-                           env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+                           env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"),
+                           # no console window per render on Windows (git_hardened.NO_WINDOW)
+                           **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}))
         if r.returncode != 0:
             return False, False
     except Exception:
@@ -739,6 +837,9 @@ try:
             # each window as last received, kept when the
             # payload drops it — what _shown() reads a passed reset from
             "rate_limits_seen": _rl_seen,
+            # the full rendered line, ANSI kept: what a render that finds this
+            # session's previous one still running repaints (CLAUDETTE_DESIGN.md "Console windows and one render per session")
+            "output": output,
         })
         _sess_cur = os.path.join(_sessions, _sid + ".json")
         _sess_tmp = _sess_cur + ".tmp"
@@ -756,4 +857,5 @@ try:
 except Exception:
     pass
 
+_release_render_lock()
 sys.stdout.write(output)

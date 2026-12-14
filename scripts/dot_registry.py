@@ -67,33 +67,38 @@ import re
 #           it for free: "?" is an invalid argument).
 #   flags:  free=False -> in-context only (usage should show the ".." form).
 #           multiline=True -> the tail may span lines, see the docstring.
+#           reads="own"|"others", launch=None|"bang"|"always" -> REQUIRED on every
+#           row: what the dot_level param may refuse (dot_level.py). "others" =
+#           lists or reads other sessions/projects; "bang" = a "!" word opens a
+#           session, "always" = the bare command does. A new row cannot ship
+#           unclassified: the assert below refuses it.
 REGISTRY = (
     (("autodone", "auto-done"), "dot_autodone", ".autodone [on|off] [all]",
-     "idle done-watchdog switch / state", {}),
+     "idle done-watchdog switch / state", {"reads": "own", "launch": None}),
     (("chart",), "dot_chart", ".chart",
-     "usage chart: the link, and if it is current", {}),
+     "usage chart: the link, and if it is current", {"reads": "own", "launch": None}),
     (("close",), "dot_close", ".close",
-     "WARN: ends this session, closes its terminal window", {}),
+     "WARN: ends this session, closes its terminal window", {"reads": "own", "launch": None}),
     (("context", "ctx"), "dot_context", ".context",
-     "context ledger: files, baseline, exact totals", {}),
+     "context ledger: files, baseline, exact totals", {"reads": "own", "launch": None}),
     (("done",), "dot_done", ".done",
-     "session-close facts: recall + persistence board", {}),
+     "session-close facts: recall + persistence board", {"reads": "own", "launch": None}),
     (("hist", "history"), "dot_hist", ".hist [N]",
-     "prompt history, oldest first; N = one in full", {}),
+     "prompt history, oldest first; N = one in full", {"reads": "own", "launch": None}),
     (("new",), "dot_new", ".new [title]",
-     "WARN: opens a new session window here, titled", {}),
+     "WARN: opens a new session window here, titled", {"reads": "own", "launch": "always"}),
     (("note",), "dot_note", ".note [text|N]",
-     "note this moment for later review; skips the agent's context", {"multiline": True}),
+     "note this moment for later review; skips the agent's context", {"multiline": True, "reads": "own", "launch": None}),
     (("proc", "procs", "process", "processes"), "dot_proc", ".proc [:all]",
-     "processes Claude started", {}),
+     "processes Claude started", {"reads": "others", "launch": None}),
     (("proj", "projects"), "dot_proj", ".proj [N|word|!new [N]]",
-     "project folders: sessions, open a new one", {}),
+     "project folders: sessions, open a new one", {"reads": "others", "launch": "bang"}),
     (("recap",), "dot_recap", "..recap",
-     "concise conversation summary + snapshot", {"free": False}),
+     "concise conversation summary + snapshot", {"free": False, "reads": "own", "launch": None}),
     (("sess", "sessions"), "dot_sess", ".sess [N|word|!r|!model]",
-     "sessions: list, search, reopen in a window", {}),
+     "sessions: list, search, reopen in a window", {"reads": "others", "launch": "bang"}),
     (("status", "s"), "dot_status", ".status",
-     "status-line snapshot: session + rate limits", {}),
+     "status-line snapshot: session + rate limits", {"reads": "own", "launch": None}),
 )
 
 USAGE_MAX = 26          # leaves a help text (aliases included) >= 62 of WIDTH 94
@@ -105,6 +110,8 @@ for _names, _mod, _usage, _help, _flags in REGISTRY:
         # ".name-x" match as "name" + junk instead of passing through).
         assert re.fullmatch(r"[A-Za-z][\w-]*[\w]", _n) or re.fullmatch(r"[A-Za-z]", _n), _n
     assert len(_usage) <= USAGE_MAX, _usage
+    assert _flags.get("reads") in ("own", "others"), _names
+    assert "launch" in _flags and _flags["launch"] in (None, "bang", "always"), _names
 
 _BY_NAME = {n: e for e in REGISTRY for n in e[0]}
 

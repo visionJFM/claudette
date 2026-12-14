@@ -29,8 +29,11 @@ Batching is a CORRECTNESS requirement, not a convenience. Rows are ordered by
 transcript mtime and a resumed session appends to its own transcript, so the
 first window to come up jumps to rank 1 and every other index shifts under you.
 Resolving all of them against one snapshot is the only way ".sess !r 7 12" can
-mean what it said — which is also why indices resolve against the LAST LISTING
-(index_read) rather than against a fresh scan.
+mean what it said — which is also why indices resolve against the LISTINGS
+(index_read) rather than against a fresh scan. A listing ADDS to that map: a
+number an earlier listing printed stays usable while it still names the same
+session, so a search leaves the full list on screen usable; one that now names
+another session is dropped, and typing it says the list was rebuilt (index_add).
 
 ":N is DEPTH, not a result count" — ":5" considers the 5 most recent sessions,
 so a filtered list comes out sparse (1, 3, 7, 40) and the index keeps meaning
@@ -61,6 +64,7 @@ REGISTRY = os.path.join(paths.CLAUDE_DIR, "sessions")
 SEEN_LIVE = 5 * 60        # ◐ claudette rendered a status line that recently
 SEEN_WARM = 60 * 60       # ·
 HEAD_BYTES = 1 << 16      # cwd/version/branch/first-stamp live in the first records
+FIRST_CWD_MAX = 2 << 20   # bytes read, record by record, when the head held no cwd
 TAIL_BYTES = 200 << 10    # title/last-prompt are rewritten near the end
 CHUNK = 1 << 22           # search prefilter reads big transcripts in slices
 BUDGET = 8.0              # seconds a search may spend before it reports partial
@@ -114,6 +118,7 @@ MODEL_OK = re.compile(r"[a-z0-9][a-z0-9.-]*\Z")   # what may reach a command lin
 # session resumed after a reboot would find its own stale map.
 INDEX_DIR = paths.log("sess_index")
 INDEX_KEEP = 50
+SPANS_MAX = 6             # runs of numbers a refusal quotes before "…"
 BOOT_TOL = 90             # s; "now - uptime" drifts a little between two reads
 
 # The size column is a FIXED number field with the unit printed beside it, so "MB"
@@ -281,31 +286,37 @@ def parse(tail):
                 return a
             continue
         a.terms.append(tok.lower())
+    # THE APPEND GESTURE: a refused or finished command stays in the input line,
+    # so the next one is often the last one plus a number (".sess starmap" then
+    # ".sess starmap 7"). A session named by number or id is the row that was on
+    # screen (ranks are global and the map resolves them), so a scope or a search
+    # beside it is what is left of that listing: ignored, never a second request.
+    # Ignoring needs a number or an id: without one, the words or the scope ARE
+    # the request, and a bare "!r" would reopen every ○ row of it.
     if a.action:
         n = len(a.idxs) + len(a.sids)
-        if a.terms:
+        if n:
+            a.terms, a.full = [], False
+        elif a.terms:
             a.err = "an action and a search at once — drop one"
-        elif a.full or ((win_seen or a.here or a.live)
-                        and (n or a.action != "resume")):
-            # A scope picks rows; numbers already did. Only ".sess :30 !r"
-            # (no session named) reads one: the ○ rows inside it.
+        elif a.full or ((win_seen or a.here or a.live) and a.action != "resume"):
+            # Only ".sess :30 !r" (no session named) reads a scope: the ○ rows
+            # inside it.
             a.err = "scope options do not apply to an action"
         # NO session named is not an error. For a fork it means the one you are
         # typing in (_resolve() puts it there); for a resume it reopens the ○ rows
         # of its scope (reopen()).
+        if a.err:
+            pass
         elif n > MAX_SPAWN:
             a.err = "%d sessions — at most %d windows at once" % (n, MAX_SPAWN)
         elif len(set(a.idxs)) != len(a.idxs) or len(set(a.sids)) != len(a.sids):
             a.err = "the same session named twice"
         return a
-    if (a.idx or a.sid) and a.terms:
-        a.err = "a session and a search at once — drop one"
-    elif a.pno and not (a.idx or a.sid):
+    if a.pno and not (a.idx or a.sid):
         a.err = "a prompt number needs a session before it"
-    elif (a.idx or a.sid) and (win_seen or a.here or a.live):
-        # An explicit session is resolved against EVERY session, window or not,
-        # so a scope token beside it would silently mean nothing.
-        a.err = "scope options do not apply to a single session"
+    elif a.idx or a.sid:
+        a.terms, a.full = [], False
     elif a.full and not a.terms:
         a.err = ":full needs something to search for"
     return a
@@ -344,6 +355,23 @@ def project_key(data):
     return slug_of(data.get("cwd") or os.getcwd()).lower()
 
 
+def own_jobs():
+    """Project folders of claudette's own background sessions, which ".sess" leaves
+    out: the chart runner works ~16 s in its fixed folder, then moves its
+    transcript out (chart_runner._keep_transcript) precisely so that it never
+    shows as a session. Listed meanwhile, it took rank 1, and its number soon
+    answered "its transcript is gone". Both spellings of the folder: macOS
+    records a cwd under $TMPDIR resolved, Windows may give %TEMP% in 8.3 form.
+    Not in scan(): ".proc" lists running processes, and the runner is one."""
+    import chart_runner
+    out = {slug_of(chart_runner.RUN_DIR).lower()}
+    try:
+        out.add(slug_of(os.path.realpath(chart_runner.RUN_DIR)).lower())
+    except (OSError, ValueError):
+        pass
+    return out
+
+
 def scan():
     """Every transcript, newest first. stat() only — no file is opened here.
 
@@ -370,12 +398,42 @@ def scan():
     return rows
 
 
+def _first_cwd(path):
+    """The first record carrying a cwd, read whole, record by record, up to
+    FIRST_CWD_MAX bytes — for a transcript whose head held none. A first prompt
+    bigger than HEAD_BYTES (a long paste, an attachment) is cut by the head read
+    and fails to parse, and the cwd sits at the END of that record: the session
+    then read as having no folder, so ".sess !r" refused it and ".proj" hid its
+    project as "no path". Parsed, not pattern-matched, so that only a record's own
+    top-level cwd counts."""
+    used = 0
+    try:
+        with open(path, "rb") as f:
+            while used < FIRST_CWD_MAX:
+                raw = f.readline(FIRST_CWD_MAX - used)
+                if not raw:
+                    return None
+                used += len(raw)
+                if b'"cwd"' not in raw:
+                    continue
+                try:
+                    d = json.loads(raw)
+                except Exception:
+                    continue          # a record longer than what is left: cut
+                if isinstance(d, dict) and d.get("cwd"):
+                    return d
+    except OSError:
+        pass
+    return None
+
+
 def meta(rec):
     """Head+tail read of one transcript: ~5 ms, whatever its size.
 
     Everything a row shows lives in the first records (cwd, version, branch) or is
     rewritten near the end (ai-title, custom-title, last-prompt). A prompt COUNT
     would need the whole file, so it belongs to the detail view, not the list.
+    A first prompt that outgrew the head costs one more bounded read (_first_cwd).
     """
     out = {"cwd": "", "branch": "", "version": "", "entry": "", "title": "",
            "last": "", "started": "", "closed": ""}
@@ -405,6 +463,12 @@ def meta(rec):
             out["started"] = d["timestamp"]
         if out["cwd"] and out["started"]:
             break
+    if not out["cwd"] and rec["size"] > HEAD_BYTES:
+        d = _first_cwd(rec["path"])
+        if d:
+            out.update(cwd=d["cwd"], branch=d.get("gitBranch") or "",
+                       version=d.get("version") or "", entry=d.get("entrypoint") or "",
+                       started=out["started"] or d.get("timestamp") or "")
     for chunk in (head, tail):
         for raw in chunk.decode("utf-8", "replace").splitlines():
             if '"ai-title"' not in raw and '"custom-title"' not in raw \
@@ -569,24 +633,28 @@ def pending(rec, m):
     return bool(m.get("last") or m.get("title"))    # nothing typed: nothing to reopen
 
 
-def index_write(cur, pairs, d=None):
+def index_write(cur, pairs, d=None, extra=None):
     """Record what this listing SHOWED: {rank: key}, for this session only.
 
     A blocked dot-command reaches the transcript only as rendered text, so this
     file is the only readable record of what was printed; a fresh scan is what
     moves. Holds ranks and keys (session ids here, project slugs for ".proj"): no
     titles, no paths, no prompt text. `d` is the directory, one per COMMAND, so
-    a ".proj" listing never resolves a ".sess !r" index.
+    a ".proj" listing never resolves a ".sess !r" index. `extra` adds fields
+    beside the map (".proj" keeps "dropped" there) and never replaces one.
     """
     d = INDEX_DIR if d is None else d
     if not cur or not pairs:
         return
+    rec = {"ts": int(time.time()), "boot": sess_launch.boot_time(),
+           "map": {str(n): sid for n, sid in pairs}}
+    for k, v in (extra or {}).items():
+        rec.setdefault(k, v)
     try:
         os.makedirs(d, exist_ok=True)
         tmp = os.path.join(d, "%s.tmp" % cur)
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"ts": int(time.time()), "boot": sess_launch.boot_time(),
-                       "map": {str(n): sid for n, sid in pairs}}, f)
+            json.dump(rec, f)
         os.replace(tmp, os.path.join(d, "%s.json" % cur))
         _index_prune(d)
     except OSError:
@@ -637,6 +705,78 @@ def index_read(cur, d=None):
     if not d.get("map"):
         return None, "the last listing recorded nothing"
     return d["map"], ""
+
+
+def index_field(cur, key, d=None):
+    """One field index_write's `extra` put beside the map, or None. Read only
+    after index_read() accepted the same file: this one skips its boot check."""
+    d = INDEX_DIR if d is None else d
+    try:
+        with open(os.path.join(d, "%s.json" % cur), encoding="utf-8") as f:
+            return json.load(f).get(key)
+    except Exception:
+        return None
+
+
+def index_add(cur, shown, now, complete, d=None):
+    """Record the numbers a listing printed, keeping those an earlier listing
+    printed while they still name the same thing (a session id here, a project
+    folder for ".proj", which shares this).
+
+    shown: [(number, id)] as printed. now: {number: id}, the whole numbering
+    `shown` belongs to, taken before any word filter. complete: that listing
+    printed its whole scope, no word filter. Numbers of the other sign belong to
+    another listing (".proj :hidden") and stay as they are. An old number that
+    now names something else is dropped and kept under "dropped", so typing it
+    says the list was rebuilt. Nothing printed, nothing written: no number on
+    screen can disagree.
+    """
+    if not cur or not shown:
+        return
+    neg = shown[0][0] < 0
+    old, _why = index_read(cur, d)
+    prior = set(index_field(cur, "dropped", d) or []) if old else set()
+    keep, dropped = {}, set()
+    for k, v in (old or {}).items():
+        try:
+            n = int(k)
+        except ValueError:
+            continue
+        if (n < 0) != neg or now.get(n) == v:
+            keep[n] = v
+        else:
+            dropped.add(n)
+    keep.update(shown)
+    gone = (dropped | prior) - set(keep)
+    if complete:
+        # The whole scope is on screen: a number it lacks was not shown, and "run
+        # it again" would send the user back to the list they just read.
+        gone = {n for n in gone if (n < 0) != neg}
+    index_write(cur, sorted(keep.items()), d, extra={"dropped": sorted(gone)})
+
+
+def spans(nums):
+    """"1–40, 44" or "-1 to -13": the numbers a listing printed, as runs. A
+    range would claim the gaps of a filtered listing were shown."""
+    runs = []
+    for n in sorted(set(nums), key=lambda n: (n < 0, abs(n))):
+        step = 1 if n > 0 else -1
+        if runs and (runs[-1][1] < 0) == (n < 0) and runs[-1][1] + step == n:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    txt = ["%d" % a if a == b else ("%d–%d" if a > 0 else "%d to %d") % (a, b)
+           for a, b in runs]
+    return ", ".join(txt[:SPANS_MAX] + (["…"] if len(txt) > SPANS_MAX else []))
+
+
+def missing(n, imap, cur):
+    """Why number n is not in this session's map: a later listing found it naming
+    another session (the list was rebuilt), or no listing showed it."""
+    if n in (index_field(cur, "dropped") or []):
+        return ("was not displayed since the list was rebuilt — run .sess again to "
+                "show the new list")
+    return "was not in that listing (it showed %s)" % spans(int(k) for k in imap)
 
 
 def registry():
@@ -983,9 +1123,7 @@ def _resolve(a, allrows, cur):
         for n in a.idxs:
             sid = imap.get(str(n))
             if sid is None:
-                shown = sorted(int(k) for k in imap)
-                errs.append("   %s%d%s %swas not in that listing (it showed %d–%d)%s"
-                            % (ACT, n, R, RED, shown[0], shown[-1], R))
+                errs.append("   %s%d%s %s%s%s" % (ACT, n, R, RED, missing(n, imap, cur), R))
             elif sid not in by_sid:
                 errs.append("   %s%d%s %s(#%s) — its transcript is gone%s"
                             % (ACT, n, R, RED, sid[:8], R))
@@ -1025,8 +1163,12 @@ def _blockers(shown, rec, m, live, cur, fork):
     if not m["cwd"]:
         return "%sno working directory recorded — resume by hand%s" % (RED, R)
     if not os.path.isdir(m["cwd"]):
-        return ("%scwd is gone: %s — recreate it first, or --resume files this "
-                "session under another project%s" % (RED, m["cwd"], R))
+        # The path gets what the line leaves (dc.mid), "skipped: " included for
+        # reopen(): printed whole, a deep one wrapped mid escape run. ".sess N"
+        # says why --resume elsewhere is no answer.
+        tail = " — recreate it first"
+        room = WIDTH - len("   %s  skipped: cwd is gone: " % shown) - len(tail)
+        return "%scwd is gone: %s%s%s" % (RED, dc.mid(m["cwd"], room), tail, R)
     return ""
 
 
@@ -1101,6 +1243,10 @@ def reopen(a, rows, live, cur):
 
 def _launch(a, head, rows, live):
     """Spawn one window per (shown, rec, meta) — every guard already passed."""
+    import dot_level
+    stop = dot_level.launch_refusal(head)
+    if stop:
+        return stop
     fork = a.action == "fork"
     verb, did = ("fork", "forked") if fork else ("resume", "resumed")
     # The only interpolation into a command line, and MODEL_OK is why it is safe:
@@ -1306,13 +1452,18 @@ def handle(data, tail, to_context):
         noisy = True
         return _emit(out, to_context, noisy)
 
-    allrows = scan()
+    # Before anything is numbered, so a rank never counts claudette's own job.
+    jobs = own_jobs()
+    allrows = [r for r in scan() if r["slug"].lower() not in jobs]
     live = registry()
     tpath = data.get("transcript_path") or ""
     if cur and tpath and not os.path.exists(tpath) \
             and not any(r["sid"] == cur for r in allrows):
         allrows.insert(0, unwritten(data, cur, here_slug))
     total = len(allrows)
+    # The whole numbering every listing here belongs to: ranks are global, so a
+    # filter, a window or a search never renumbers a session.
+    now = {i + 1: r["sid"] for i, r in enumerate(allrows)}
     if not total:
         return _emit(["%s.sess%s %s— no transcripts under %s%s"
                       % (ACT, R, TIME, PROJECTS, R)], to_context, False)
@@ -1337,18 +1488,25 @@ def handle(data, tail, to_context):
     if a.idx is not None or a.sid:
         if a.idx is not None:
             # An index means the same session in every view, so it resolves from
-            # the last listing here too — otherwise ".sess 7" and ".sess !r 7"
-            # could name different sessions once the list has moved. With no
-            # listing to resolve against, the global rank is still the honest
-            # answer, and this view changes nothing if it is wrong.
+            # the listings here too — otherwise ".sess 7" and ".sess !r 7" could
+            # name different sessions once the list has moved, and a number they
+            # did not show is answered as "!r" answers it. With no listing to
+            # resolve against, the global rank is the number a listing would print.
             imap, _why = index_read(cur)
             sid = (imap or {}).get(str(a.idx))
             rec = next((r for r in allrows if r["sid"] == sid), None) if sid else None
             if rec is not None:
                 n = a.idx
+            elif sid is not None:
+                return _emit(["%s.sess %d%s %s(#%s) — its transcript is gone%s"
+                              % (ACT, a.idx, R, RED, sid[:8], R)], to_context, False)
             elif a.idx > total:
                 return _emit(["%s.sess %d%s %s— no such session; this machine has %d%s"
                               % (ACT, a.idx, R, TIME, total, R)], to_context, False)
+            elif imap is not None:
+                return _emit(["%s.sess %d%s %s%s%s"
+                              % (ACT, a.idx, R, RED, missing(a.idx, imap, cur), R)],
+                             to_context, False)
             else:
                 n, rec = a.idx, allrows[a.idx - 1]
         else:
@@ -1411,9 +1569,10 @@ def handle(data, tail, to_context):
                 out.append("    %s%3d│%s %s%s%s %s%s%s"
                            % (TITLE, pn, R, TIME, dc.hm(e.ts), R,
                               TEXT, snippet(e.one, a.terms, WIDTH - 16), R))
-        # Only the rows actually rendered: an index the user could not read is
-        # not one they can type.
-        index_write(cur, [(n, rec["sid"]) for n, rec, _m, _r, _t in hits])
+        # Only the rows actually rendered are added: an index the user could not
+        # read is not one they can type. The full list still on screen stays
+        # usable (index_add).
+        index_add(cur, [(n, rec["sid"]) for n, rec, _m, _r, _t in hits], now, False)
         out += legend(a, len(hits), len(considered), len(picked), total,
                       "searched %d in %.1fs" % (len(cands), elapsed))
         if partial:
@@ -1433,7 +1592,7 @@ def handle(data, tail, to_context):
     else:
         head = "%s.sess%s %s— sessions on this machine, newest first%s" % (ACT, R, TIME, R)
         out = listing(cands, live, cur, head)
-        index_write(cur, [(n, rec["sid"]) for n, rec, _m in cands])
+        index_add(cur, [(n, rec["sid"]) for n, rec, _m in cands], now, True)
         out += legend(a, len(cands), len(considered), len(picked), total)
         # Counted over the rows shown: this line previews ".sess !r" with the
         # same scope options, which reads exactly these rows.

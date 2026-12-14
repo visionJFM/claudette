@@ -23,7 +23,8 @@ USAGE = ["%s.new%s %s— WARN: opens a new session in a new window, in this sess
          "title%s" % (dc.ACT, dc.R, dc.TIME, dc.R),
          "   %sa title: letters, digits, spaces and - _ . , : ' ( ) — up to 80, "
          "not starting with -%s" % (dc.TIME, dc.R),
-         "   %sanother folder or a model: %s.proj !new N%s" % (dc.TIME, dc.R + dc.ACT, dc.R)]
+         "   %sanother folder or a model: %s.proj N !new <title>%s" % (dc.TIME, dc.R + dc.ACT,
+                                                                     dc.R)]
 
 
 def _emit(lines, to_context, noisy):
@@ -36,10 +37,8 @@ def _emit(lines, to_context, noisy):
 def handle(data, tail, to_context):
     if dc.is_help(tail):
         return _emit(USAGE, to_context, False)
-    if tail and not dot_proj.NAME_OK.match(tail):
-        bad = sorted(set(ch for ch in tail if not dot_proj.NAME_OK.match("a" + ch)))
-        why = (("not allowed in a title: %s" % " ".join(bad)) if bad
-               else "a title cannot start with - or exceed 80 characters")
+    why = dot_proj.title_refusal(tail) if tail else ""
+    if why:
         return _emit(["%s.new%s %s— nothing launched: %s%s"
                       % (dc.ACT, dc.R, dc.RED, why, dc.R)] + USAGE, to_context, True)
     a = dot_proj.Args()
@@ -48,8 +47,7 @@ def handle(data, tail, to_context):
     if not allrows:
         return _emit(["%s.new%s %s— no transcripts under %s%s"
                       % (dc.ACT, dc.R, dc.TIME, ds.PROJECTS, dc.R)], to_context, False)
+    # act() echoes the title under its "opened" line, for ".proj N !new <title>" too.
     lines = dot_proj.act(a, dot_proj.group(allrows), data.get("session_id") or "",
                          ds.registry(), ds.project_key(data))
-    if tail and lines and "opened" in lines[0]:
-        lines.insert(1, "   %stitled%s %s%s" % (dc.TIME, dc.R + dc.TEXT, tail, dc.R))
     return _emit(lines, to_context, False)

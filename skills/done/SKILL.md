@@ -498,19 +498,27 @@ applies: pathspec form, no `--amend`, no `git add -A`, never the index.
 
 ## Slot P — commits → remote
 
-- Requested → push until the ahead-count is 0. `P` is an end condition, not a force flag: never
-  `--force` / `--force-with-lease`; already up to date → push nothing and say so; verify by
-  ahead-count afterwards, not by the push command's exit code.
+- Requested → push the commits you read, by SHA, in rounds until the ahead-count is 0. A round:
+  `push-diff.sh <repo_root>` scans what is outgoing up to the current commit, `<sha>`, and names
+  it in its `PUSH` line; read `git diff <upstream>..<sha> -U0`; run that `PUSH` line; check the
+  remote's own tip (`git ls-remote <remote> <ref>`) is `<sha>`, not the command's exit code.
+  **Never the branch name**: another session can commit between your read and your push, and
+  the branch carries its unread commit along. Commits that arrived meanwhile, or a fix you made
+  after the read, are a new SHA: the next round scans and reads them first. Stop at a finding.
+- `P` is an end condition, not a force flag: never `--force` / `--force-with-lease`; a SHA the
+  remote refuses (someone pushed meanwhile) is the user's call. Already up to date → push
+  nothing and say so. Still ahead after your rounds → `pushed up to <sha>, N still ahead`, and
+  the line keeps its `!`.
 - Not requested → report the ahead-count and stop. Commits survive `/clear`.
 - Some of those commits may be another session's. Say so before pushing them blind.
 - Ahead-count > 0 → `!`, with the count and whose commits they are. Commits survive `/clear`, so
   closing it is the user's call; the block header is what says so, not the mark.
 - `P` is the current branch only. Other local branches are not this skill's business: the probe
   does not list them, and the report never mentions them.
-- The leak scan governs `P` like any other push: run `push-diff.sh <repo_root>` for the repo you
-  are pushing (roots already computed for `done_probe.py --repo`), then inspect what is leaving.
-  Stop and report if leaks found or files skipped. `leak_scan.enabled` false → say "no push leak
-  scan rule on this machine"; `null` → say it could not be determined. A `COVERAGE` line naming a
+- The scan in those rounds is the push leak scan, run for the repo you are pushing (roots
+  already computed for `done_probe.py --repo`). Stop and report if leaks found or files
+  skipped. `leak_scan.enabled` false → say "no push leak scan rule on this machine"; `null` →
+  say it could not be determined. A `COVERAGE` line naming a
   skipped or unavailable class is reported with the verdict — `clean` then means clean of what
   ran. Never imply a scan that did not happen.
 - Everything the project normally does around a commit still happens: its hooks, its message
@@ -574,7 +582,8 @@ Recommendation: C, then R docs/tools — 3 days of unowned work is the only real
   `Blocked on that:` → `-`, which also keeps the pair visually joined. `In progress:` and every
   wrapped continuation line → two spaces, neutral.
 - **A `Done:` bullet never claims a push that `P` denies** — name the shas, and say "pushed" only
-  when the ahead-count is 0. Two answers to one question is worse than one answer late.
+  when the ahead-count is 0, "pushed up to <sha>" otherwise. Two answers to one question is worse
+  than one answer late.
 - **Columns: the colour prefix in 1–2, the mark (`!` or `?`) in column 3, the id in 5, the label
   in 7, the colon in 15.** The mark column still works by scarcity — a gap carries `!`, a clean
   line leaves it blank.

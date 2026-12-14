@@ -209,7 +209,9 @@ def decide(now, armed_at, phase, st, turns, since_done, crons, may, capped,
         return "stand_down", "scheduled work (cron)"
     try:
         import hook_compact_done
-        if hook_compact_done.scheduled(st, now):
+        # The Stop input's job list is Claude Code's own: when it came, the transcript
+        # is read for a loop only.
+        if hook_compact_done.scheduled(st, now, crons_known=isinstance(crons, list)):
             return "stand_down", "scheduled work (loop or cron)"
     except Exception:
         pass

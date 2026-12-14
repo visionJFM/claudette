@@ -48,7 +48,10 @@
 #                        at step 5, so this is what it is about to create
 #   - outgoing commits — every blob of every commit in @{upstream}..HEAD; anything
 #                        gating at the push itself runs after the commit exists,
-#                        and the working tree no longer holds what is leaving
+#                        and the working tree no longer holds what is leaving.
+#                        HEAD is read once, and a `PUSH <repo>: git push <remote>
+#                        <sha>:<ref>` line gives the push of exactly that commit
+#                        (none when nothing is outgoing or the upstream is unknown)
 # A repo with no upstream cannot have its outgoing side determined: that is
 # reported as `unknown`, which is NOT an all-clear.
 #
@@ -346,11 +349,28 @@ for repo in ${REPOS[@]+"${REPOS[@]}"}; do
     fi
 
     upstream=$(git -C "$repo" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null)
+    # THE TIP IS READ ONCE, and the count, the list, the scan and the PUSH line all
+    # name that commit. Another session can commit while this runs or while the
+    # agent reads, and a push of the branch name would then send a commit nobody
+    # scanned or read; the PUSH line sends the one scanned (CLAUDETTE_DESIGN.md
+    # "The push sends the commit read").
+    push_line=""
     if [ -n "$upstream" ]; then
-        range="$upstream..HEAD"
+        tip=$(git -C "$repo" rev-parse -q --verify HEAD 2>/dev/null)
+        tip=${tip:-HEAD}
+        range="$upstream..$tip"
         ahead=$(git -C "$repo" rev-list --count "$range" 2>/dev/null || echo 0)
-        echo "--- Outgoing commits ($range): $ahead ---"
+        echo "--- Outgoing commits ($upstream..${tip:0:12}): $ahead ---"
         [ "$ahead" -gt 0 ] && git -C "$repo" log --oneline --no-decorate "$range" 2>/dev/null | head -40
+        # The upstream's own remote and ref, not the local branch name: a local
+        # branch may track a branch of another name.
+        br=$(git -C "$repo" symbolic-ref -q --short HEAD 2>/dev/null)
+        rem=$(git -C "$repo" config "branch.$br.remote" 2>/dev/null)
+        mref=$(git -C "$repo" config "branch.$br.merge" 2>/dev/null)
+        if [ "$ahead" -gt 0 ] && [ "$tip" != HEAD ] && [ -n "$rem" ] && [ "$rem" != . ] \
+                && [ -n "$mref" ]; then
+            push_line="git push $rem $tip:$mref"
+        fi
     else
         range=""
         echo "--- Outgoing commits: NO UPSTREAM — cannot determine what a push would send ---"
@@ -390,6 +410,7 @@ for repo in ${REPOS[@]+"${REPOS[@]}"}; do
 
     # Before RESULT, so RESULT stays the last line of the block and keeps its exact
     # `RESULT <repo>: <verdict>` shape — callers split that line on its last colon.
+    [ -n "$push_line" ] && echo "PUSH $repo: $push_line"
     echo "COVERAGE $repo: $COVERAGE"
     echo "RESULT $repo: $verdict"
     echo ""

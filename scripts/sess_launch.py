@@ -555,6 +555,14 @@ def spawn(p, env=None):
     """Fire and forget. Returns (ok, error_text)."""
     if not p.ok:
         return False, p.why
+    # Backstop for dot_level: the dot-command callers refuse before planning, with a
+    # proper answer; this catches a future caller that forgets to ask.
+    try:
+        import dot_level
+        if dot_level.blocks_launch(dot_level.level()[0]):
+            return False, "session launches are blocked here (dot_level)"
+    except ImportError:
+        pass
     if p.script:
         try:
             _write_launch_script(*p.script)

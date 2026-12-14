@@ -26,6 +26,11 @@ HARD_ENV = {
 }
 HARD_ARGS = ["-c", "credential.interactive=false"]
 
+# A status line render may have no console to share: without CREATE_NO_WINDOW,
+# Windows gives each git (and the credential helper it starts) a console window
+# of its own, flashing on screen every render - visible on a slow machine.
+NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
 
 def kill_tree(proc):
     """Kill git and its children: git-remote-https and the credential helper
@@ -52,7 +57,8 @@ def run(repo, args, timeout, extra_config=()):
         # decoded as UTF-8").
         p = subprocess.Popen(["git", "-C", repo] + HARD_ARGS + list(extra_config) + list(args),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, encoding="utf-8", errors="replace", env=env)
+                             text=True, encoding="utf-8", errors="replace", env=env,
+                             **NO_WINDOW)
     except Exception as e:
         return False, "", str(e)
     try:

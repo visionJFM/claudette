@@ -10,14 +10,21 @@ Claudette works with **up to two repos**:
 
 | Repo | What it holds | What claudette does with it |
 |---|---|---|
-| `$HOME/.claude/skills/claudette` | the claudette plugin — all scripts, `features_def.json`, subskills, docs | `update` pulls it; nothing here pushes it |
+| `$HOME/.claude/skills/claudette` | the claudette plugin — all scripts, `features_def.json`, subskills, docs | `update` pulls it; `push` pushes it only from a development clone |
 | `$HOME/.claude` | the user's personal root, shown as `my` in the status line — `CLAUDE.md`, `<owner>-ideas/`, `skills/<owner>-*`, `.gitignore` | **only with the `my_root_repo_sync` feature on**: `update` pulls it, `push` pushes it, the status line watches it. A user's `~/.claude` may be their own repo that has nothing to do with claudette, so claudette runs no git on it without that consent. The scripts enforce this themselves; do not work around it |
+
+This claudette folder (the skill's base directory) is a **development clone** when it holds
+`docs/CLAUDETTE_DEV.md` (developer notes, not published) or, in an older clone,
+`CLAUDETTE_DEV.md` at its root: the two places `pull.sh` checks. Otherwise it is an
+**install**. To tell which, Read both files by absolute path with `limit: 1`, rather than
+with a file search, which can miss them; "file does not exist" for both is an install's normal
+answer.
 
 Everything claudette applies to a machine comes from **`features_def.json`** (what claudette
 can do) filtered by **`prefs.local.json`** (what this machine has agreed to). There is no
 `settings.json` source file and no `CLAUDE.md` source file any more: `features_apply.py`
-assembles both. **Edit the registry, never the assembled output, when `docs/CLAUDETTE_DEV.md`
-exists in this folder (a development clone).** On an install, a change to a tracked file
+assembles both. **Edit the registry, never the assembled output, when this folder is a
+development clone.** On an install, a change to a tracked file
 blocks the next pull: tune with `--param`, a project override or `statusline_custom`, or
 switch the feature off and keep your own setting beside it.
 
@@ -76,10 +83,10 @@ Decide from it, in order:
    error or conflict →
    **lead with that and do not report the rest as an update**; a plan printed under a failed
    pull describes a stale machine. Then:
-   - When the repo that failed is this claudette folder and `docs/CLAUDETTE_DEV.md` is absent
-     from this folder (an install, not a development clone), offer to reinstall, whatever the
-     reason: the agent install section of `README.md`, which keeps the user's answers and
-     logs. Name the edited files `pull.sh` listed, which the reinstall replaces.
+   - When `pull.sh` advised reinstalling claudette, which it does only on an install, offer
+     to reinstall, whatever the reason: the agent install
+     section of `README.md`, which keeps the user's answers and logs. Name the edited files
+     `pull.sh` listed, which the reinstall replaces.
    - Otherwise, `reason: "auth"` (exit 4) means git could not authenticate to the remote:
      nothing was pulled, and the named repos cannot even tell how far behind they are. Give
      the cause as git's own lines in `git_said`, quoted, rather than a cause they do not
@@ -179,9 +186,9 @@ leaves the machine half-updated (new registry, old config), so there is no pull-
 
 Pushes the user's personal `~/.claude` repo, and only with `my_root_repo_sync` on. **Read
 `$HOME/.claude/skills/claudette/docs/CLAUDETTE_PUSH.md` and follow it** — write-access probe,
-pull-if-behind, the content guard, then commit+push through the run logger. If
-`docs/CLAUDETTE_DEV.md` (developer notes, not published) exists in this folder, this is a
-development clone: also follow its "Pushing claudette itself" section. Two rules hold even
+pull-if-behind, the content guard, then commit+push through the run logger. If this folder
+is a development clone, also follow the "Pushing claudette itself" section of its developer
+notes (`CLAUDETTE_DEV.md`). Two rules hold even
 without the doc: a `SECRET?` hit from the guard means **rotate the credential**, never work
 around it; a rejected push means this machine consumes that repo — skip it and don't suggest
 `push` again this session.
@@ -202,8 +209,9 @@ untracked by design and lives in the plugin — never describe root-repo dirt as
 Migration leftovers (`*.premigration`, `*.backup`, `prefs.wrong.keep.json`) get "delete after
 verifying the machine" — never a push suggestion. Suggest `push` only for the `~/.claude` repo,
 when its TRACKED content changed and this machine can write to it (see `docs/CLAUDETTE_PUSH.md` step
-1). A local change in the claudette clone is reported as one: `push` does not carry it, and the
-next pull may refuse to merge over it.
+1). On an install, a local change in the claudette clone is reported as one: `push` does not
+carry it, and the next pull may refuse to merge over it. On a development clone, `push` also
+pushes the claudette clone's commits.
 
 ## `doctor`
 

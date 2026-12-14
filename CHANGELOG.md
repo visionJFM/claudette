@@ -7,6 +7,37 @@ Each published version of claudette, newest first. The numbers follow
 - the second when a feature, a verb or a dot-command is added;
 - the third for fixes and wording.
 
+## [1.3.0] - 2026-12-14
+
+- New `dot_level` setting (`/claudette prefs`), asked once at the next `/claudette update`: how
+  much the dot-commands may do on this machine.
+  - `full` (default) changes nothing.
+  - `no_launch` refuses every command that opens a session window (`.new`, `.proj !new`,
+    `.sess !r`).
+  - `session_only` also refuses what lists other sessions and projects (`.sess`, `.proj`,
+    `.proc`).
+  These commands run the same way from the phone (Remote Control) or from a scheduled task the
+  model created as from the keyboard. Refused commands stay in the `.` list, marked `×`. It
+  makes these actions harder to trigger, but it is not a security boundary: a session can
+  still be asked to do the same by other means.
+- `.proj` and `.sess` keep their numbers after a search, so `.proj !new 44` still opens row 44
+  of the full list shown just before. A number typed beside a scope or search words names the
+  row that listing printed: `.proj :20 3` is row 3 of `.proj :20`. `.proj` hides temporary,
+  deleted and pathless folders, and folders where every session was started by a program
+  (tagged `app`); `.proj :hidden` lists them.
+- `.proj !new <title>` names the new session with the text after the action.
+- The push leak scan rule now pushes the commit it read, by its SHA, rather than the branch
+  name, so a commit another session makes meanwhile waits for its own read.
+- Turn style v4: `W` and `Go` numbers mean nothing outside the session or in a file, and each
+  recommendation the user may take or leave separately gets its own `Go`.
+- `.sess` no longer lists the short-lived session that updates the usage chart, and finds a
+  session's folder even when its first prompt is very long.
+- Auto-done no longer mistakes a scheduled task that was deleted or already ran for pending
+  work, which kept it from running before an idle compaction.
+- On Windows, the status line no longer flashes console windows, and one session runs only one
+  status line refresh at a time.
+- `/claudette sync` recognizes a development copy of claudette reliably on Windows.
+
 ## [1.2.6] - 2026-11-20
 
 - `/claudette:done`, typed or run by the idle report, finds the temporary folders where other

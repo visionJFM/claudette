@@ -84,7 +84,9 @@ IDLE_MIN = 45            # below this the compaction is the session at work
 CTX_MAX = 80              # % of the window: at or above, a full-context compaction
 RESTORE_WINDOW_S = 15 * 60  # a `keep` older than this was another compaction
 WAKE_WAIT_S = 8           # how long the wake waits for the gate's decision line
-RECURRING_MAX_S = 7 * 86400  # Claude Code expires recurring crons after 7 days
+# A recurring cron's lifetime when its CronCreate result does not state one
+# (`toolUseResult.maxAgeMs`): older clients expired them after 7 days.
+RECURRING_MAX_S = 7 * 86400
 REPORT_MAX = 6000         # chars of report carried into instructions / context
 LOG_CAP_BYTES = 256 * 1024
 LOG_KEEP = 400
@@ -98,6 +100,10 @@ SYS_REMINDER = re.compile(r"<system-reminder>.*?(?:</system-reminder>|\Z)", re.S
 NOT_PROMPT = ("<command-name>", "<command-message>", "<local-command", "<task-notification>")
 NOT_PROMPT_KINDS = ("task-notification",)
 SCHED_TOOLS = ("CronCreate", "ScheduleWakeup")
+# The job id in a CronCreate / CronDelete result text ("Scheduled recurring job 1a2b3c4d (",
+# "Scheduled one-shot task 9c0d1e2f (", "Cancelled job 1a2b3c4d."), when the row has no
+# structured `toolUseResult`.
+JOB_ID_RE = re.compile(r"\b(?:job|task) ([0-9a-f]{6,})\b")
 
 
 def _epoch(ts):
@@ -145,10 +151,17 @@ def scan(path):
     wake_ln        line of the last row carrying WAKE_MARKER
     timer_ln       line of the last row carrying TIMER_MARKER (the idle timer's wake)
     report_ln, report   the last done report an assistant wrote
-    sched          [(line, epoch, tool, input)] scheduling calls not the watchdog's
+    sched          [(line, epoch, tool, input, tool_use_id)] scheduling calls not the
+                   watchdog's
+    jobs           {tool_use_id: {"id", "max_age_s"}} what each CronCreate made
+    failed         tool_use_ids of CronCreate calls whose result is an error
+    deleted        job ids a CronDelete cancelled
+    fired          job ids Claude Code ran (a user row's `scheduledTaskId`)
     None when the file cannot be read."""
     st = {"last_activity": None, "prompt_ln": -1, "wake_ln": -1, "timer_ln": -1,
-          "report_ln": -1, "report": None, "sched": []}
+          "report_ln": -1, "report": None, "sched": [],
+          "jobs": {}, "failed": set(), "deleted": set(), "fired": set()}
+    calls = {}  # tool_use_id -> (tool, input) of the cron calls whose result is awaited
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             for ln, line in enumerate(fh, 1):
@@ -185,10 +198,20 @@ def scan(path):
                         elif b.get("type") == "tool_use" and b.get("name") in SCHED_TOOLS:
                             inp = b.get("input") if isinstance(b.get("input"), dict) else {}
                             if WATCHDOG_MARKER not in json.dumps(inp):
-                                st["sched"].append((ln, ts, b.get("name"), inp))
+                                st["sched"].append((ln, ts, b.get("name"), inp, b.get("id")))
+                                if b.get("id") and b.get("name") == "CronCreate":
+                                    calls[b["id"]] = ("CronCreate", inp)
+                        elif b.get("type") == "tool_use" and b.get("name") == "CronDelete":
+                            inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                            if b.get("id"):
+                                calls[b["id"]] = ("CronDelete", inp)
                     continue
                 if row.get("isSidechain"):
                     continue
+                if row.get("scheduledTaskId"):
+                    st["fired"].add(str(row["scheduledTaskId"]))
+                if calls and isinstance(content, list):
+                    _cron_results(row, content, calls, st)
                 txt = _text(content)
                 if WAKE_MARKER in txt:
                     st["wake_ln"] = ln
@@ -201,21 +224,70 @@ def scan(path):
     return st
 
 
-def scheduled(st, now):
-    """Is the user's own scheduled work running in this session? A self-pacing loop
-    schedules its next wake every turn, so one since the last prompt means a loop;
-    a recurring cron lives up to 7 days wherever it was created. Deleted jobs are
-    not tracked: a false positive only means no report, the safe side."""
-    for ln, ts, tool, inp in st["sched"]:
+def _cron_results(row, content, calls, st):
+    """Record what Claude Code answered to the session's CronCreate and CronDelete calls:
+    the job a create made and the lifetime it stated, the job a delete cancelled, a
+    create that failed. The structured `toolUseResult` belongs to the whole row, so it
+    is read only when the row carries a single tool result; the result text is the
+    fallback."""
+    results = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"]
+    meta = row.get("toolUseResult") if len(results) == 1 else None
+    meta = meta if isinstance(meta, dict) else {}
+    for b in results:
+        call = calls.pop(b.get("tool_use_id"), None)
+        if call is None:
+            continue
+        tool, inp = call
+        if b.get("is_error"):
+            if tool == "CronCreate":
+                st["failed"].add(b["tool_use_id"])
+            continue
+        m = JOB_ID_RE.search(_text(b.get("content")) if isinstance(b.get("content"), list)
+                             else str(b.get("content") or ""))
+        jid = meta.get("id") or (m.group(1) if m else None)
+        if tool == "CronDelete":
+            jid = inp.get("id") or jid
+            if jid:
+                st["deleted"].add(str(jid))
+        elif jid:
+            age = meta.get("maxAgeMs")
+            ok = isinstance(age, (int, float)) and not isinstance(age, bool) and age > 0
+            st["jobs"][b["tool_use_id"]] = {"id": str(jid),
+                                            "max_age_s": age / 1000.0 if ok else None}
+
+
+def scheduled(st, now, crons_known=False):
+    """Is the user's own scheduled work running in this session?
+    - a self-pacing loop: the last ScheduleWakeup since the last prompt did not stop it
+      (a loop schedules its next wake every turn);
+    - a recurring cron until it is deleted or expires, by the lifetime Claude Code stated
+      when it created the job, else RECURRING_MAX_S;
+    - a one-shot cron created since the last prompt, until it is deleted or has fired.
+    crons_known: the caller holds Claude Code's own list of the session's jobs (the Stop
+    input's `session_crons`), so only a loop is read here. A job whose result row is
+    missing still counts: a false positive only means no report, the safe side."""
+    loop = False
+    jobs, failed = st.get("jobs") or {}, st.get("failed") or ()
+    gone = set(st.get("deleted") or ())
+    for e in st["sched"]:
+        ln, ts, tool, inp = e[:4]
+        uid = e[4] if len(e) > 4 else None
         if tool == "ScheduleWakeup":
-            if not inp.get("stop") and ln > st["prompt_ln"]:
+            if ln > st["prompt_ln"]:
+                loop = not inp.get("stop")
+            continue
+        if crons_known or (uid and uid in failed):
+            continue
+        job = jobs.get(uid) or {}
+        jid = job.get("id")
+        if jid and jid in gone:
+            continue
+        if inp.get("recurring", True) is not False:
+            if ts is None or now - ts < (job.get("max_age_s") or RECURRING_MAX_S):
                 return True
-        elif inp.get("recurring", True) is not False:
-            if ts is None or now - ts < RECURRING_MAX_S:
-                return True
-        elif ln > st["prompt_ln"]:
+        elif ln > st["prompt_ln"] and not (jid and jid in (st.get("fired") or ())):
             return True
-    return False
+    return loop
 
 
 def ctx_pct(session_id):

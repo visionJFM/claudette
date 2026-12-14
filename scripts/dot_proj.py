@@ -10,14 +10,29 @@ is the count of sessions launched there.
 GRAMMAR — the frozen namespaces of dot_registry.py, nothing new invented:
 
     digits      position    .proj 3          that project's sessions
-    :word       scope       :20 :*
+                            .proj -2         a hidden one's (numbered by :hidden)
+    :word       scope       :20 :* :hidden
     !word       action      .proj !new 3 7   a new session in each, one window
                             .proj !opus 3    the same, on a named model
                             .proj !sonnet    no project named = the one you are in
+                            .proj 3 !new Fix it   titled "Fix it" (see TITLE)
     anything    content     .proj lab        substring AND over the path
                             .proj lab !new   content NAMES it, when it matches one
 
 "!" is the side-effect sigil: ".proj" alone cannot change anything.
+
+A NUMBER NAMES ITS ROW WHEREVER IT SITS, a title aside: ".proj :20 3" and
+".proj lab 3" are ".proj 3", and ".proj lab !new 3" launches into 3. A command
+stays in the input line, so the next one is often it plus a number; what sits
+beside the number is what is left of the listing, ignored (parse(), "the append
+gesture").
+
+TITLE: once a project is named — a number anywhere before it, or words before the
+action — the text after the action, from its first word that is not a number or
+a scope, is the new session's title, verbatim (`claude --name`, as ".new" does):
+".proj 4 !new Draft", ".proj lab !opus Sprint 2". With nothing named, words after
+the action name the project, as they always did (".proj !new lab"). A number is
+never a title: ".proj 3 !new 7" opens two windows. See _title_start().
 
 AN ACTION WITH NO PROJECT MEANS HERE. ".proj !sonnet" opens another window on the
 project already on screen, at its STARTUP FOLDER, never at the live cwd — see
@@ -29,10 +44,18 @@ changes neither, so the live cwd is irrelevant to which project a session is in.
 Everything here keys off the project folder name: "←you", the bare-action target,
 and path_of()'s check that a recorded cwd re-encodes to the folder it was found in.
 
-The window options ":N" and ":*" are the whole scope namespace; ":here" and ":live"
-answer "unknown option".
+The scope namespace is the window options ":N" and ":*", plus ":hidden"; ":here"
+and ":live" answer "unknown option".
 
-WORDS WITH AN ACTION ARE THE IDENTITY FORM — what "#hex" is to ".sess". They must
+HIDDEN ROWS: a temporary folder, a project with no recorded path, a gone folder and
+an "app" folder (every session in it started headless: `claude -p` or the Agent
+SDK, as a program's built-in chat does) are left out of every listing, BEFORE the
+window is cut, and get no number there.
+".proj :hidden" lists them alone, numbered -1, -2 … so that no visible number
+moves when one of them comes or goes.
+
+WORDS WITH AN ACTION ARE THE IDENTITY FORM — what "#hex" is to ".sess": the words
+before the action, or after it when nothing comes before (TITLE). They must
 match exactly ONE project; zero and many are both answered rather than guessed at,
 because picking a best match would make a launch depend on a ranking nobody saw.
 It is also the only way to act with no listing on disk.
@@ -75,9 +98,16 @@ and for the same correctness reason as ".sess !r": launching into project 3
 writes a transcript there, which makes it project 1 and shifts everything below
 it. Its OWN directory, never sess_index — one map per command, or ".proj" would
 silently answer a ".sess !r N".
+
+A LISTING ADDS TO THE MAP RATHER THAN REPLACING IT: a number an earlier listing
+printed stays usable while it still names the same folder in the numbering the
+new listing belongs to, so a filtered search leaves the full list on screen
+usable. One that now names another folder is dropped and recorded as such, and
+typing it says the list was rebuilt (index_update()).
 """
 import os
 import re
+import tempfile
 import time
 
 import dot_common as dc
@@ -91,6 +121,9 @@ COL_PATH = 60             # see row(): WIDTH minus every fixed cell, "  NN open"
 # What the last listing showed: {rank: slug}. Same contract and same pruning as
 # sess_index (CLAUDETTE_LOGS.md), a separate directory on purpose.
 INDEX_DIR = paths.log("proj_index")
+# Folders whose projects are hidden as temporary. None = the system's own
+# (temp_roots()); a test sets a tuple, since its fixtures live under the temp dir.
+TEMP_ROOTS = None
 
 # Every spelling of the one action. None = pass no --model, so the machine's own
 # default (settings.json / the /model choice) wins. The models come from dot_sess,
@@ -105,7 +138,7 @@ USAGE = [
     "%s.proj%s %s— usage:%s" % (ACT, R, TIME, R),
     "   %s.proj%s              %sproject folders, alphabetical; colour = open / recent / gone%s"
     % (ACT, R, TIME, R),
-    "   %s.proj 2%s            %sits sessions, newest first — then %s.sess N%s%s%s"
+    "   %s.proj 2  .proj -2%s  %sits sessions, newest first — then %s.sess N%s%s%s"
     % (ACT, R, TIME, R + ACT, R + TIME, "", R),
     "   %s.proj lab%s          %sfilter by path (every word must match)%s"
     % (ACT, R, TIME, R),
@@ -117,7 +150,11 @@ USAGE = [
     "standing%s" % (ACT, R, TIME, R),
     "   %s.proj lab !sonnet%s  %sname it by a word instead of a number — it must "
     "match one%s" % (ACT, R, TIME, R),
+    "   %s.proj 3 !new Fix%s   %stitled \"Fix\": the words after the action, once a "
+    "project is named%s" % (ACT, R, TIME, R),
     "   %s:20 :*%s %sdepth — how many of the most recently used are read%s"
+    % (ACT, R, TIME, R),
+    "   %s:hidden%s %sapp, temporary, no-path and gone folders, numbered -1, -2 …%s"
     % (ACT, R, TIME, R),
     "   %s!%s %sis the only thing here with a side effect; without one nothing "
     "changes%s" % (ACT, R, TIME, R),
@@ -128,10 +165,11 @@ USAGE = [
 
 class Args(object):
     __slots__ = ("window", "terms", "err", "action", "model", "idxs", "idx",
-                 "name", "label")
+                 "name", "label", "hidden")
 
     def __init__(self):
         self.window = DEFAULT_WINDOW
+        self.hidden = False              # ":hidden": list the hidden rows instead
         self.terms, self.err = [], ""
         self.action, self.model, self.idxs = None, None, []
         self.idx = None                  # a project to open up, no action
@@ -146,12 +184,60 @@ class Args(object):
 NAME_OK = re.compile(r"(?=[^-])[\w .,:'()-]{1,80}\Z")
 
 
+def title_refusal(text):
+    """Why `text` cannot be a title, "" when it can. Shared with ".new"."""
+    if NAME_OK.match(text):
+        return ""
+    bad = sorted(set(ch for ch in text if not NAME_OK.match("a" + ch)))
+    return (("not allowed in a title: %s" % " ".join(bad)) if bad
+            else "a title cannot start with - or exceed 80 characters")
+
+
+def _number(quoted, tok):
+    return not quoted and (tok.isdigit() or (tok[:1] == "-" and tok[1:].isdigit()))
+
+
+def _title_start(toks):
+    """Index of the token a title starts at, or None.
+
+    The title is the text after the action, from its first token that is not a
+    number or a scope (or another "!" word), and only once a project is named
+    outside it: a number before that token, or a word before the action. With
+    nothing named, those words are the identity form, as before titles existed,
+    so ".proj !new lab" still launches into the project matching "lab" — and the
+    append gesture on its ambiguity answer, ".proj !new lab 3", launches into 3
+    rather than titling a session "lab 3".
+    """
+    ai = next((i for i, (q, t, _s) in enumerate(toks) if not q and t.startswith("!")),
+              None)
+    if ai is None:
+        return None
+    named = any(_number(q, t) or q or t[:1] not in "!:#" for q, t, _s in toks[:ai])
+    for j in range(ai + 1, len(toks)):
+        q, t, _s = toks[j]
+        if _number(q, t):
+            named = True
+        elif q or t[:1] not in "!:":
+            return j if named else None
+    return None
+
+
 def parse(tail):
     """Tail -> Args. Every rejection is a usage answer, never a pass-through."""
     a = Args()
     win_seen = False
-    toks = [(m.group(1) is not None, m.group(2) if m.group(2) is not None else m.group(1))
-            for m in ds._TOK.finditer(tail)]
+    found = [(m.group(1) is not None, m.group(2) if m.group(2) is not None else m.group(1),
+              m.start()) for m in ds._TOK.finditer(tail)]
+    # The title is cut off BEFORE either loop reads a token, so a "!", "#" or ":"
+    # inside it is the title's to refuse, never read as an action, an id or a scope.
+    ti = _title_start(found)
+    title = None
+    if ti is not None:
+        title = tail[found[ti][2]:].strip()
+        if len(title) > 1 and title[0] == title[-1] == '"' and '"' not in title[1:-1]:
+            title = title[1:-1]         # one quoted title: the quotes only group it
+        found = found[:ti]
+    toks = [(q, t) for q, t, _s in found]
 
     # Read FIRST: an action is what makes a digit mean a project rather than an
     # error, exactly as in ".sess".
@@ -184,6 +270,14 @@ def parse(tail):
             return a
         if tok.startswith(":"):
             opt = tok[1:].lower()
+            if opt == "hidden":
+                # Not a depth: the hidden rows are few and listed whole, so a
+                # window beside it would silently mean nothing.
+                if win_seen:
+                    a.err = ":hidden lists every hidden project — drop the depth"
+                    return a
+                a.hidden = win_seen = True
+                continue
             if opt in ("*", "all"):
                 opt_win = 0
             elif opt.isdigit() and int(opt) > 0:
@@ -194,13 +288,17 @@ def parse(tail):
                 a.err = "unknown option :%s" % opt
                 return a
             if win_seen:
-                a.err = "two windows given — pick one of :N or :*"
+                a.err = ("two windows given — pick one of :N or :*" if not a.hidden
+                         else ":hidden lists every hidden project — drop the depth")
                 return a
             a.window, win_seen = opt_win, True
             continue
-        if tok.isdigit():
-            if int(tok) < 1:
-                a.err = "project 0 does not exist — the list starts at 1"
+        if tok.isdigit() or (tok[:1] == "-" and tok[1:].isdigit()):
+            # A negative number is a hidden row's, as ":hidden" printed it; quoted,
+            # "-3" stays text to search for.
+            if int(tok) == 0:
+                a.err = ("project 0 does not exist — the list starts at 1, "
+                         "hidden ones at -1")
                 return a
             if a.action:
                 a.idxs.append(int(tok))
@@ -217,27 +315,53 @@ def parse(tail):
             continue
         a.terms.append(tok.lower())
 
+    # ":hidden" prints only negative numbers, so a positive one beside it is a
+    # dropped minus, and an action on it would open a window on the wrong row.
+    plus = [n for n in a.idxs + [a.idx] if n is not None and n > 0]
+    if a.hidden and plus:
+        a.err = "hidden rows are numbered -1, -2 … — type -%d" % plus[0]
+        return a
+    # THE APPEND GESTURE: a refused or finished command stays in the input line,
+    # so the next one is often the last one plus a number (".proj :20" then
+    # ".proj :20 3"). A number names the row that listing printed, wherever it
+    # sits (the map resolves it, a search keeps the full list's numbers), so a
+    # scope or words beside it are what is left of the listing: ignored, never a
+    # second request. The window still numbers the no-map fallback (handle()).
+    # Ignoring needs a number: without one, the words or the scope ARE the request.
     if a.action:
-        # Terms WITH an action are allowed, and they are the identity form: a
-        # filter matching exactly one project names it the way ".sess !r #ad2"
-        # names a session, needs no listing to resolve against, and cannot go
-        # stale when a launch renumbers the list. Ambiguity is answered by
-        # showing the candidates, never by picking one (act()).
-        if a.terms and a.idxs:
-            a.err = "name projects by number or by word, not both"
-        elif win_seen:
-            a.err = "scope options do not apply to an action"
+        # Terms WITH an action and no number are the identity form: a filter
+        # matching exactly one project names it the way ".sess !r #ad2" names a
+        # session, needs no listing to resolve against, and cannot go stale when
+        # a launch renumbers the list. Ambiguity is answered by showing the
+        # candidates, never by picking one (act()).
+        if a.idxs:
+            a.terms = []
+        elif a.hidden:
+            # by_terms() never picks a hidden row, and a bare action means here.
+            a.err = ("a hidden project is named by its number — %s.proj !%s -N%s"
+                     % (ACT, a.action, R + TIME))
+        elif win_seen and not a.terms:
+            # A depth picks no project: launching "here" would ignore what was typed.
+            a.err = "a scope names no project — add its number"
         # NO project named is not an error: it means the one you are standing
         # in, resolved in act().
+        if a.err:
+            pass
         elif len(a.idxs) > ds.MAX_SPAWN:
             a.err = "%d projects — at most %d windows at once" % (len(a.idxs), ds.MAX_SPAWN)
         elif len(set(a.idxs)) != len(a.idxs):
             a.err = "the same project named twice"
+        elif title is not None and len(a.idxs) > 1:
+            a.err = "one title names one session — name one project"
+        elif title is not None:
+            # Checked here, on the exact string that becomes a.name: act()'s
+            # assert is a tripwire, not the gate.
+            a.err = title_refusal(title)
+            if not a.err:
+                a.name = title
         return a
-    if a.idx is not None and (a.terms or win_seen):
-        # The detail view resolves against every project, window or not, so a
-        # scope beside it would silently mean nothing (".sess"'s own rule).
-        a.err = "a project and a filter at once — drop one"
+    if a.idx is not None:
+        a.terms = []
     return a
 
 
@@ -285,13 +409,137 @@ def alpha(groups):
     where the basename alone would scatter them.
     """
     for g in groups:
-        if "path" not in g:
-            g["path"] = path_of(g)
-            g["gone"] = bool(g["path"]) and not os.path.isdir(g["path"])
+        _fill(g)
     return sorted(groups, key=lambda g: (g["path"] or g["slug"]).lower())
 
 
+def _fill(g):
+    """The path and whether it is gone, read once per project (a head read)."""
+    if "path" not in g:
+        g["path"] = path_of(g)
+        g["gone"] = bool(g["path"]) and not os.path.isdir(g["path"])
+    return g
+
+
+_TEMP_CACHE = []
+
+
+def _norm(p):
+    return os.path.normcase(os.path.abspath(p))
+
+
+def temp_roots():
+    """The temporary directories, each as typed and resolved: macOS records a cwd
+    under /tmp as /private/tmp, and Windows may give %TEMP% in 8.3 short form."""
+    if TEMP_ROOTS is not None:
+        return TEMP_ROOTS
+    if not _TEMP_CACHE:
+        roots = [tempfile.gettempdir()] + (["/tmp"] if os.name != "nt" else [])
+        out = set()
+        for r in roots:
+            out.add(_norm(r))
+            try:
+                out.add(os.path.normcase(os.path.realpath(r)))
+            except (OSError, ValueError):
+                pass
+        _TEMP_CACHE.append(tuple(sorted(x for x in out if x)))
+    return _TEMP_CACHE[0]
+
+
+def headless(g):
+    """True when every session of this project was started headless: entrypoint
+    "sdk-…" (`claude -p` records "sdk-cli", the SDKs "sdk-ts" / "sdk-py").
+
+    The test hook_turn_style_headless already applies: only the "sdk-" prefix
+    counts, so an empty or unknown entrypoint (a near-empty transcript, the IDE's
+    "claude-vscode", a value a later client invents) reads as interactive and
+    keeps the row visible. Wrongly hiding a project the user types in costs more
+    than showing one a program drives.
+
+    Newest first, stopping at the first interactive session, so a project the
+    user works in costs the one read path_of() already made (_meta). Only a
+    folder that is headless all the way down is read to its oldest session."""
+    for rec in sorted(g["rows"], key=lambda r: r["mtime"], reverse=True):
+        if not _meta(rec)["entry"].startswith("sdk-"):
+            return False
+    return bool(g["rows"])
+
+
+def hidden_kind(g):
+    """Why every listing leaves this project out — "no path", "temporary",
+    "gone", "app" — or "" for a visible one. Computed once per project and kept
+    on it.
+
+    No filesystem call beyond _fill()'s, except resolving a path that carries an
+    8.3 "~": a path on an absent drive must not cost a second wait. "app" comes
+    LAST, after the checks that cost nothing more, so a gone or temporary folder
+    keeps the kind that says why it cannot be used, and is never read through."""
+    if "hidden" in g:
+        return g["hidden"]
+    _fill(g)
+    kind = ""
+    if not g["path"]:
+        kind = "no path"
+    else:
+        p = _norm(g["path"])
+        if "~" in p:
+            try:
+                p = os.path.normcase(os.path.realpath(g["path"]))
+            except (OSError, ValueError):
+                pass
+        # On a component boundary: "Temp\claude" must not claim "Temp\claudette-x".
+        if any(p == r or p.startswith(r.rstrip("\\/") + os.sep) for r in temp_roots()):
+            kind = "temporary"
+        elif g["gone"]:
+            kind = "gone"
+        elif headless(g):
+            kind = "app"
+    g["hidden"] = kind
+    return kind
+
+
+def visible_window(groups, window):
+    """(visible, hidden, unread) for a window, walking the recency order.
+
+    Hidden rows are set aside BEFORE the window is cut: counted toward it, a
+    temporary folder pushes the oldest visible project out and shifts every rank
+    after it ("`.proj` numbers across a filtered listing"). `unread` is what lies
+    past the window, never classified, so its paths cost nothing."""
+    vis, hid = [], []
+    for i, g in enumerate(groups):
+        if window and len(vis) >= window:
+            return vis, hid, groups[i:]
+        (hid if hidden_kind(g) else vis).append(g)
+    return vis, hid, []
+
+
+def ranked(groups, window):
+    """[(rank, group)] exactly as a listing at this window numbers its rows."""
+    return list(enumerate(alpha(visible_window(groups, window)[0]), 1))
+
+
+def ranked_hidden(groups):
+    """[(-rank, group)] as ":hidden" numbers them: every hidden project, by path."""
+    return [(-i, g) for i, g in
+            enumerate(alpha([g for g in groups if hidden_kind(g)]), 1)]
+
+
+def matches(g, terms):
+    return all(t in (g["path"] + " " + g["slug"]).lower() for t in terms)
+
+
 PROBE = 3         # transcripts tried for a cwd before giving up on a project
+
+
+def _meta(rec):
+    """ds.meta() once per transcript per command, kept on the scan row: path_of()
+    and headless() both start from the newest transcript, and reading it twice
+    would add a read to every project of every listing. Kept on the row rather
+    than in a module cache, so it lives exactly as long as the scan it describes."""
+    m = rec.get("_meta")
+    if m is None:
+        m = rec["_meta"] = ds.meta(rec)
+    return m
 
 
 def path_of(g):
@@ -311,7 +559,7 @@ def path_of(g):
     probe failing it is the same answer as no cwd at all: _blockers() refuses.
     """
     for rec in sorted(g["rows"], key=lambda r: r["mtime"], reverse=True)[:PROBE]:
-        cwd = ds.meta(rec)["cwd"]
+        cwd = _meta(rec)["cwd"]
         if cwd and ds.slug_of(cwd).lower() == g["slug"].lower():
             return cwd
     return ""
@@ -386,6 +634,11 @@ def tier(g, live):
     into the next command in the block's own yellow and nothing else in it, and
     ".sess" and ".proj" keep that contract, which rules yellow out for "recent".
     """
+    kind = g.get("hidden")
+    if kind in ("temporary", "no path", "app"):
+        # Seen only under ":hidden". "temp", not "temporary": the tag column is
+        # budgeted for 7 cells (row()).
+        return TIME, "temp" if kind == "temporary" else kind
     if g["gone"]:
         return TIME, "✗ gone"
     nlive = sum(1 for s in g["sids"] if s in live)
@@ -416,21 +669,23 @@ def row(n, g, live, here_slug):
     # blank on every row that is not open.
     # Bare rank: the number you can type is the block's own yellow, and it only
     # works at the start of the line. Same contract as ".hist" and ".sess".
-    return "%3d %s%s%5s%s%s%4d%s  %s %s%s" % (
-        n, mark(g, live, here_slug),
+    # n None = a row printed with no number (a candidate past the window).
+    return "%3s %s%s%5s%s%s%4d%s  %s %s%s" % (
+        "·" if n is None else n, mark(g, live, here_slug),
         TIME, ds._ago(int(time.time() - g["mtime"])), R,
         TITLE, g["n"], R,
         ds.you_cell(path, colour, COL_PATH, you),
         ds.size_cell(g["size"], colour), tag)
 
 
-def legend(a, shown, considered, machine, empties):
+def legend(a, shown, hid, unread, machine, empties, here_slug):
     """The line that must never let a filtered, windowed list look complete:
     what was shown, out of how many projects exist.
 
     There is no scope clause: every project on this machine is always in scope and
-    the only things that hold rows back are the window and the terms, both of
-    which the line names.
+    the only things that hold rows back are the window, the terms and hiding, all
+    of which these lines name. `hid` is what the window walk set aside; `unread`
+    lies past the window, unclassified.
     """
     out = []
     win = "all" if not a.window else str(a.window)
@@ -448,10 +703,28 @@ def legend(a, shown, considered, machine, empties):
         out.append("%s   transcripts older than %dd are deleted by Claude Code — "
                    "%s/claudette prefs%s %sraises it (claude_history_floor)%s"
                    % (TIME, keep, R + ACT, R + TIME, "", R))
-    if a.window and considered < machine:
+    if hid:
+        out += hidden_lines(hid, here_slug)
+    if a.window and unread:
         out.append("%s   %d project(s) outside the %d most recently used — widen with%s "
                    "%s.proj :100%s %sor%s %s:*%s"
-                   % (TIME, machine - considered, a.window, R, ACT, R, TIME, R, ACT, R))
+                   % (TIME, len(unread), a.window, R, ACT, R, TIME, R, ACT, R))
+    return out
+
+
+KINDS = ("app", "temporary", "no path", "gone")
+
+
+def hidden_lines(hid, here_slug):
+    """How many rows hiding held back, by kind, and how to see them."""
+    counts = [(k, sum(1 for g in hid if g["hidden"] == k)) for k in KINDS]
+    out = ["%s   %d hidden (%s) — %s.proj :hidden%s %slists them%s"
+           % (TIME, len(hid), ", ".join("%d %s" % (c, k) for k, c in counts if c),
+              R + ACT, R + TIME, "", R)]
+    mine = next((g for g in hid if g["slug"].lower() == here_slug), None)
+    if mine:
+        out.append("%s   this session's own project is one of them (%s)%s"
+                   % (TIME, mine["hidden"], R))
     return out
 
 
@@ -473,12 +746,8 @@ def here_project(groups, here_slug):
     is no fallback to the live cwd, so a missing path never moves anything.
     """
     for g in groups:
-        if g["slug"].lower() != here_slug:
-            continue
-        if "path" not in g:
-            g["path"] = path_of(g)
-            g["gone"] = bool(g["path"]) and not os.path.isdir(g["path"])
-        return g["path"]
+        if g["slug"].lower() == here_slug:
+            return _fill(g)["path"]
     return ""
 
 
@@ -494,20 +763,37 @@ def _blockers(g):
     return ""
 
 
-def index_write_hits(cur, pairs):
-    """Every path that PRINTS numbered project rows records them, and there are
-    three: the listing, the search, and the ambiguity refusal below."""
-    ds.index_write(cur, [(n, g["slug"]) for n, g in pairs], INDEX_DIR)
+def index_update(cur, shown, fresh):
+    """Record the numbers a listing printed, keeping those an earlier listing
+    printed while they still name the same folder.
+
+    Every output that prints numbered project rows calls this: the listing, the
+    search, ":hidden" and the ambiguity refusal. `fresh` is the whole numbering
+    `shown` belongs to — every rank of its window, or every hidden rank — taken
+    before any word filter. Numbers of the other sign belong to another listing
+    and stay as they are. An old number that now names another folder is dropped
+    and kept under "dropped", so typing it says the list was rebuilt.
+    Nothing printed, nothing written: no number on screen can disagree. The
+    merge itself is dot_sess.index_add(), shared with ".sess".
+    """
+    ds.index_add(cur, [(n, g["slug"]) for n, g in shown],
+                 {n: g["slug"] for n, g in fresh}, len(shown) == len(fresh), INDEX_DIR)
 
 
-def matching(groups, terms):
-    """Projects whose PATH contains every term, carrying their display ranks."""
-    return [(n, g) for n, g in enumerate(alpha(groups), 1)
-            if all(t in (g["path"] + " " + g["slug"]).lower() for t in terms)]
+spans = ds.spans          # "1–40, 44": the numbers a listing printed, as runs
+
+
+def missing(n, imap, cur):
+    """Why number n is not in the map: the list was rebuilt since it was printed
+    (a later listing found it naming another folder), or no listing showed it."""
+    if n in (ds.index_field(cur, "dropped", INDEX_DIR) or []):
+        return ("was not displayed since the list was rebuilt — run %s again%s"
+                % ((".proj :hidden", "") if n < 0 else (".proj", " to show the new list")))
+    return "was not in that listing (it showed %s)" % spans(int(k) for k in imap)
 
 
 def by_terms(a, groups, live, here_slug, cur):
-    """([(rank, group)], error_lines) for ".proj lab !sonnet".
+    """([(label, group)], error_lines) for ".proj lab !sonnet".
 
     Words WITH an action are the identity form, and the rule that makes them safe
     is that they must name exactly one project. Zero and many are both answered,
@@ -515,27 +801,38 @@ def by_terms(a, groups, live, here_slug, cur):
     ranking the user never saw, which is the whole failure the index map exists
     to prevent, reintroduced through the back door.
 
-    Searched over EVERY project, not the default window — a word is not a
+    Searched over every VISIBLE project, not the default window — a word is not a
     position, so nothing about it should depend on how deep the last list went.
+    Hidden ones are counted, never picked. The candidates of an ambiguity carry
+    the numbers ".proj" prints, so one project never shows two numbers.
     """
-    hits = matching(groups, a.terms)
+    hits = [g for g in groups if matches(_fill(g), a.terms)]
+    vis = [g for g in hits if not hidden_kind(g)]
     q = " ".join('"%s"' % t for t in a.terms)
-    if not hits:
-        return [], ["   %sno project path contains %s%s" % (RED, q, R)]
-    if len(hits) > 1:
-        shown = hits[:8]
-        lines = ["   %s%s matches %d projects — add a word, or use its number:%s"
-                 % (RED, q, len(hits), R)]
-        for n, g in shown:
-            lines.append(row(n, g, live, here_slug))
-        # These numbers came from a FRESH scan, and ".proj !new 3" resolves
-        # against the last listing — so unless this counts as one, the number on
-        # screen and the number that launches can name different projects the
-        # moment any live session writes. Telling someone to type a number is
-        # what makes an output a listing; record it.
-        index_write_hits(cur, shown)
-        return [], lines
-    return hits, []
+    also = (["%s   %d hidden project(s) match too — %s.proj :hidden %s%s"
+             % (TIME, len(hits) - len(vis), R + ACT, q, R)]
+            if len(hits) > len(vis) else [])
+    if not vis:
+        return [], ["   %sno %sproject path contains %s%s"
+                    % (RED, "visible " if also else "", q, R)] + also
+    if len(vis) == 1:
+        return [(q, vis[0])], []
+    fresh = ranked(groups, DEFAULT_WINDOW)
+    rank = {g["slug"]: n for n, g in fresh}
+    shown = alpha(vis)[:8]
+    lines = ["   %s%s matches %d projects — add a word, or use its number:%s"
+             % (RED, q, len(vis), R)]
+    for g in shown:
+        lines.append(row(rank.get(g["slug"]), g, live, here_slug))
+    if any(g["slug"] not in rank for g in shown):
+        lines.append("%s   · = past the %d most recently used: add a word to name it%s"
+                     % (TIME, DEFAULT_WINDOW, R))
+    if a.name:
+        # The number cannot be appended here: after the title, it would join it.
+        lines.append("%s   with a title, the number goes before the action: "
+                     "%s.proj N !%s <title>%s" % (TIME, R + ACT, a.action, R))
+    index_update(cur, [(rank[g["slug"]], g) for g in shown if g["slug"] in rank], fresh)
+    return [], lines + also
 
 
 def act(a, groups, cur, live, here_slug):
@@ -545,6 +842,10 @@ def act(a, groups, cur, live, here_slug):
     the user now has to sort out, a refusal costs one retype and nothing moved.
     """
     head = "%s%s%s" % (ACT, a.label or ".proj !%s" % a.action, R)
+    import dot_level
+    stop = dot_level.launch_refusal(head)
+    if stop:
+        return stop
     if not a.idxs and not a.terms:
         # No project named: the one this session BELONGS to — its startup folder,
         # never the live cwd (here_project). Labelled "here" rather than a number
@@ -568,9 +869,7 @@ def act(a, groups, cur, live, here_slug):
         for n in a.idxs:
             slug = imap.get(str(n))
             if slug is None:
-                shown = sorted(int(k) for k in imap)
-                errs.append("   %s%d%s %swas not in that listing (it showed %d–%d)%s"
-                            % (ACT, n, R, RED, shown[0], shown[-1], R))
+                errs.append("   %s%d%s %s%s%s" % (ACT, n, R, RED, missing(n, imap, cur), R))
             elif slug not in by_slug:
                 errs.append("   %s%d%s %s— that project has no transcript left%s"
                             % (ACT, n, R, RED, R))
@@ -618,6 +917,8 @@ def act(a, groups, cur, live, here_slug):
     # its transcript has already made its project number 1.
     out = ["%s %s— opened %d new session(s)%s, one new window each%s"
            % (head, TIME, len(done), (" on %s" % model) if model else "", R)]
+    if a.name and done:
+        out.append("   %stitled%s %s%s" % (TIME, R + TEXT, a.name, R))
     for _n, g, _e in done:
         out.append("   %s%s%s" % (TEXT, g["path"], R))
     for n, g, err in failed:
@@ -645,8 +946,16 @@ def detail(n, g, allrows, live, cur):
     is sessions, so ".sess 4" and ".sess !r 4" must answer from it. The project
     map is left untouched on purpose, so ".proj !new 2" still works right after
     drilling in — the two maps record two different listings and neither can
-    answer for the other.
+    answer for the other. It ADDS to that map, as a ".sess" search does, so the
+    full ".sess" list still on screen stays usable.
     """
+    # Numbered as ".sess" numbers them: without claudette's own job, unless that
+    # job is what is being drilled into.
+    jobs = ds.own_jobs()
+    if g["slug"].lower() in jobs:
+        jobs = set()
+    allrows = [r for r in allrows if r["slug"].lower() not in jobs]
+    now = {i + 1: r["sid"] for i, r in enumerate(allrows)}
     rows = [(i + 1, r) for i, r in enumerate(allrows) if r["slug"] == g["slug"]]
     over = max(0, len(rows) - DETAIL_MAX)
     rows = rows[:DETAIL_MAX]
@@ -666,7 +975,7 @@ def detail(n, g, allrows, live, cur):
         R + TEXT, count, R + TIME,
         state, R)
     out = ds.listing(cands, live, cur, head, proj=False)
-    ds.index_write(cur, [(i, rec["sid"]) for i, rec, _m in cands])
+    ds.index_add(cur, [(i, rec["sid"]) for i, rec, _m in cands], now, False)
     if g["gone"]:
         out.append("   %sthe folder is gone — resuming any of these files the "
                    "session under another project%s" % (RED, R))
@@ -713,39 +1022,42 @@ def handle(data, tail, to_context):
 
     if a.idx is not None:
         # Like ".sess N", this resolves from the last listing when there is one,
-        # so ".proj 2" and ".proj !new 2" can never name different projects; with
-        # no listing the global rank is the honest answer, and a view changes
-        # nothing if it is wrong.
+        # so ".proj 2" and ".proj !new 2" can never name different projects, and a
+        # number that listing did not show is answered rather than guessed. With
+        # no listing, the number a listing WOULD print: the same numbers or none,
+        # at the window typed beside it (".proj :20 3" = row 3 of ".proj :20").
         imap, _why = ds.index_read(cur, INDEX_DIR)
-        slug = (imap or {}).get(str(a.idx))
-        g = next((x for x in groups if x["slug"] == slug), None) if slug else None
-        if g is None:
-            if a.idx > len(groups):
-                return _emit(["%s.proj %d%s %s— no such project; this machine has %d%s"
-                              % (ACT, a.idx, R, TIME, len(groups), R)], to_context, False)
-            # No map: fall back to the rank a listing WOULD print, never to the
-            # internal recency order — the same numbers or none.
-            g = alpha(groups)[a.idx - 1]
-        if "path" not in g:
-            g["path"] = path_of(g)
-            g["gone"] = bool(g["path"]) and not os.path.isdir(g["path"])
-        return _emit(detail(a.idx, g, allrows, live, cur), to_context, False)
+        if imap is not None:
+            slug = imap.get(str(a.idx))
+            g = next((x for x in groups if x["slug"] == slug), None) if slug else None
+            if g is None:
+                why = (missing(a.idx, imap, cur) if slug is None
+                       else "— that project has no transcript left")
+                return _emit(["%s.proj %d%s %s%s%s" % (ACT, a.idx, R, RED, why, R)],
+                             to_context, False)
+        else:
+            nums = dict(ranked_hidden(groups) if a.idx < 0
+                        else ranked(groups, a.window))
+            g = nums.get(a.idx)
+            if g is None:
+                return _emit(["%s.proj %d%s %s— no such project number; %s.proj%s %slists "
+                              "them%s" % (ACT, a.idx, R, TIME, R + ACT, R + TIME, "", R)],
+                             to_context, False)
+        return _emit(detail(a.idx, _fill(g), allrows, live, cur), to_context, False)
+
+    if a.hidden:
+        return _emit(hidden_listing(a, groups, live, here_slug, cur), to_context, False)
 
     # THE WINDOW IS STILL DEPTH IN RECENCY; only the DISPLAY is alphabetical.
-    # ":20" therefore means "the 20 projects I used most recently, listed by
-    # path" — which keeps ":N" a bound on the WORK (mtime is free, the path is a
+    # ":20" therefore means "the 20 visible projects I used most recently, listed
+    # by path" — which keeps ":N" a bound on the WORK (mtime is free, the path is a
     # read) and keeps it a meaningful filter, where "the 20 alphabetically first"
     # would be neither. `groups` is mtime-ordered for exactly this.
-    considered = groups if not a.window else groups[:a.window]
-
-    # The path costs a read, so it is fetched only for what the window kept —
-    # and it has to be fetched before the sort, because it IS the sort key.
-    # Ranks are the position in this order; at the default window that is every
-    # project, so a number keeps meaning the same project until a NEW folder is
-    # used — which is the whole reason the display order is alphabetical.
-    considered = alpha(considered)
-    rows = [(n, g) for n, g in enumerate(considered, 1)
-            if all(t in (g["path"] + " " + g["slug"]).lower() for t in a.terms)]
+    # Ranks are the position in the path order, taken BEFORE the word filter, so a
+    # search prints the same number as the full list.
+    vis, hid, unread = visible_window(groups, a.window)
+    fresh = list(enumerate(alpha(vis), 1))
+    rows = [(n, g) for n, g in fresh if matches(g, a.terms)]
 
     if a.terms:
         head = ("%s.proj%s %s— %s%d project folder(s)%s %smatching %s%s"
@@ -757,11 +1069,11 @@ def handle(data, tail, to_context):
         # Each word in the legend WEARS the colour it explains, so the header is
         # the key to the table under it: "sessions" is blue because the blue
         # column is the session count.
+        # No "gone" key: gone folders are hidden rows now (":hidden").
         head = ("%s.proj%s %s— %s%d project folders%s"
                 " · by path · %ssessions%s"
                 " · %sopen%s"
-                " · %srecent%s (7d)"
-                " · gone%s"
+                " · %srecent%s (7d)%s"
                 % (ACT, R, TIME, R + TEXT, len(rows), R + TIME,
                    R + TITLE, R + TIME,
                    R + OK, R + TIME,
@@ -770,16 +1082,19 @@ def handle(data, tail, to_context):
     out = [head]
     for n, g in rows:
         out.append(row(n, g, live, here_slug))
-    # Only the rows actually rendered: an index the user could not read is not
-    # one they can type.
-    index_write_hits(cur, rows)
-    out += legend(a, len(rows), len(considered), len(groups),
-                  empty_folders({g["slug"] for g in groups}))
+    # Only the rows actually rendered are added: an index the user could not read
+    # is not one they can type.
+    index_update(cur, rows, fresh)
+    out += legend(a, len(rows), hid, unread, len(groups),
+                  empty_folders({g["slug"] for g in groups}), here_slug)
     if not rows:
-        out.append("%s   nothing matched — the filter reads the project PATH only,%s"
-                   % (TIME, R))
-        out.append("%s   not what was said in it (%s.sess word%s %sdoes that)%s"
-                   % (TIME, R + ACT, R, TIME, R))
+        if a.terms:
+            out.append("%s   nothing matched — the filter reads the project PATH only,%s"
+                       % (TIME, R))
+            out.append("%s   not what was said in it (%s.sess word%s %sdoes that)%s"
+                       % (TIME, R + ACT, R, TIME, R))
+        else:
+            out.append("%s   every project in the window is hidden%s" % (TIME, R))
         return _emit(out, to_context, True)
     out.append("%sUse %s%s.proj N%s %sfor its sessions · %s%s.proj !new N%s %sfor a fresh "
                "one there (%s!opus%s %s…)%s"
@@ -788,6 +1103,32 @@ def handle(data, tail, to_context):
     out.append("%s    %s.proj !sonnet%s %swith no number opens one where you are "
                "standing%s" % (TIME, R + ACT, R + TIME, "", R))
     return _emit(out, to_context, False)
+
+
+def hidden_listing(a, groups, live, here_slug, cur):
+    """".proj :hidden" — the rows every listing leaves out, alone, numbered -1, -2 …
+    in path order. Negative so that no visible number moves when one comes or goes;
+    every hidden project, since they are few and a depth would hide some again."""
+    fresh = ranked_hidden(groups)
+    rows = [(n, g) for n, g in fresh if matches(g, a.terms)]
+    what = ("matching " + " + ".join('"%s"' % t for t in a.terms)
+            if a.terms else "by path · app · temp · no path · gone")
+    out = ["%s.proj :hidden%s %s— %s%d hidden project folder(s)%s · %s%s"
+           % (ACT, R, TIME, R + TEXT, len(rows), R + TIME, what, R)]
+    for n, g in rows:
+        out.append(row(n, g, live, here_slug))
+    index_update(cur, rows, fresh)
+    out.append("%s   %d shown · %d project folder(s) with transcripts · %d visible: "
+               "%s.proj%s" % (TIME, len(rows), len(groups), len(groups) - len(fresh),
+                              R + ACT, R))
+    if not rows:
+        out.append("%s   %s%s" % (TIME, "nothing matched" if a.terms
+                                  else "nothing is hidden", R))
+        return out
+    out.append("%sUse %s%s.proj -N%s %sfor its sessions · %s%s.proj !new -N%s %sfor a fresh "
+               "one there%s"
+               % (TIME, R, ACT, R, TIME, R, ACT, R, TIME, R))
+    return out
 
 
 def _emit(lines, to_context, noisy):

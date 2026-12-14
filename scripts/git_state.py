@@ -65,12 +65,17 @@ def parse(text):
     return out
 
 
+# No console window per git call on Windows: see git_hardened.NO_WINDOW.
+_NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
+
 def _run(args, cwd, timeout):
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
     # UTF-8 rather than the locale codec: a non-ASCII branch name in the status header.
     return subprocess.run(["git"] + args, capture_output=True, text=True,
                           encoding="utf-8", errors="replace",
-                          cwd=cwd, timeout=timeout, env=env)
+                          cwd=cwd, timeout=timeout, env=env,
+                          **_NO_WINDOW)
 
 
 def read(cwd, timeout=5):

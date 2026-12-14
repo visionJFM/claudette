@@ -46,12 +46,17 @@ Run commands verbatim (rule in SKILL.md).
    This is the preview *before* you commit; step 4 pushes what you commit here, and the
    `claude_md_push_leak_scan` rule applies to that push like any other — with `<repo_root>` passed,
    and with your own read of what is leaving, which the script's output does not contain.
-4. Show which files will be staged, ask for confirmation, then commit and push with a short
-   message (no co-authors). Run the push through the run logger, so what left this machine is
-   recorded like the pull and the apply are (`logs/config_runs/` — see `CLAUDETTE_LOGS.md`):
+4. Show which files will be staged, ask for confirmation, then commit with a short message (no
+   co-authors). Scan again now that the commit exists, read what leaves, and push the commit
+   read by its SHA, as the scan's `PUSH` line gives it, never the branch name: other sessions
+   commit to this repo, and one doing so between the read and the push would send its commit
+   unread. Run the push through the run logger, so what left this machine is recorded like the
+   pull and the apply are (`logs/config_runs/` — see `CLAUDETTE_LOGS.md`):
    ```
    bash "$HOME/.claude/skills/claudette/scripts/run.sh" log_run.sh push -- \
-     git -C "$HOME/.claude" push
+     git -C "$HOME/.claude" push <remote> <sha>:<ref>
    ```
+   Then check the remote's tip is that SHA (`git -C "$HOME/.claude" ls-remote <remote> <ref>`);
+   commits that arrived meanwhile wait for the next scan and read.
    One `log_run.sh` call per command; each appends a `== push ==` section. Its exit status is the
    command's, so a rejected push still reports as failed.

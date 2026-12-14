@@ -66,7 +66,8 @@
     "audible_speak_volume": 50
   },
   "ask_params": [
-    "owner"
+    "owner",
+    "dot_level"
   ],
   "groups": {
     "claudette": "Claudette features",
@@ -207,15 +208,17 @@
       "zone": "claude_md",
       "name": "Push leak scan",
       "default": true,
-      "what": "A CLAUDE.md rule that, before any `git push`, runs `push-diff.sh` for that repo — which greps every outgoing blob for credential shapes and for this machine's own hostname and username — and then has Claude read the lines the push adds for anything no fixed pattern can match.",
-      "benefit": "Covers every repo you push from. The script catches the mechanical half, including this machine's hostname and OS username, built at scan time so the names are never written down anywhere. Claude's read of the added lines catches the rest — personal data, a customer name, a stray `.env` — and the rule now names that read as reading lines. Partial coverage stops the push instead of passing as clean.",
-      "cost": "~90 tokens of context in every session, plus one script run and a read of the added lines before each push. No enforcement: a push made without following the rule is simply unscanned, and nothing says so afterwards.",
+      "what": "A CLAUDE.md rule that, before any `git push`, runs `push-diff.sh` for that repo — which greps every outgoing blob for credential shapes and for this machine's own hostname and username — and then has Claude read the lines the push adds for anything no fixed pattern can match, and push the commit it read by its SHA.",
+      "benefit": "Covers every repo you push from. The script catches the mechanical half, including this machine's hostname and OS username, built at scan time so the names are never written down anywhere. Claude's read of the added lines catches the rest — personal data, a customer name, a stray `.env` — and the rule now names that read as reading lines. Partial coverage stops the push instead of passing as clean. The push sends the commit read, by its SHA, so a commit another session makes meanwhile waits for its own read instead of leaving unread.",
+      "cost": "~130 tokens of context in every session, plus one script run and a read of the added lines before each push. No enforcement: a push made without following the rule is simply unscanned, and nothing says so afterwards.",
       "alternative": "Scan by hand on the pushes you happen to think of it: `push-diff.sh <repo_root>` plus your own read of the outgoing commits. Or put a `pre-push` hook in each repo you care about — that one is enforced rather than remembered, and it also covers pushes you type yourself and pushes buried in `npm run deploy` or a Makefile, which this rule never sees.",
       "claude_md": [
         "- Before any `git push`, run `bash \"{S}/run.sh\" push-diff.sh <repo_root>`, then READ the lines",
-        "  it adds (`git diff <upstream>..HEAD -U0 | grep '^+'`) for what fixed patterns cannot match.",
-        "  A file list or `--stat` is NOT that read. Size picks HOW you read it, never WHETHER.",
-        "  Stop and show me if leaks found, or if any of what is leaving went unread."
+        "  it adds (`git diff <upstream>..<sha> -U0 | grep '^+'`, `<sha>` = the commit it scanned) for",
+        "  what fixed patterns cannot match. A file list or `--stat` is NOT that read. Size picks HOW you",
+        "  read it, never WHETHER. Stop and show me if leaks found, or if any of what is leaving went unread.",
+        "  Push the commit you read by its SHA (its `PUSH` line), never the branch name, then check that",
+        "  the remote's tip is that SHA. Commits that arrived since are read and pushed by a later push."
       ],
       "params": {
         "leak_scan_classes": ["secret", "host", "user"]
@@ -429,8 +432,11 @@
       ],
       "what": "Prompts starting with `.` are answered by a hook for zero tokens (`.` lists them: .hist, .done, .status, …); the `..` form of any command answers in context instead, which costs a turn but reaches the phone app.",
       "benefit": "Session questions (prompt history, persistence gaps, usage) answered instantly without spending tokens or polluting the context window.",
-      "cost": "Reserves the `.`/`..` prompt prefixes for the declared command names — `.hist` never reaches Claude (any other dot-leading prompt still does).",
+      "cost": "Reserves the `.`/`..` prompt prefixes for the declared command names — `.hist` never reaches Claude (any other dot-leading prompt still does). Some commands open session windows (`.new`, `.proj !new`, `.sess !r`) or list every session and project on the machine (`.sess`, `.proj`, `.proc`), and they run from the phone (Remote Control) or from a cron job the model scheduled just as from the keyboard — a hook cannot tell them apart. The `dot_level` param narrows that: `full` (default, everything), `no_launch` (no command opens a session; suggested unless you open projects remotely on purpose), `session_only` (also nothing that reads other sessions). It is friction, not a security boundary: a session can still be asked to do the same by other means.",
       "alternative": "Ask the model in a full sentence and spend a turn — plus the answer occupies context for the rest of the session.",
+      "params": {
+        "dot_level": "full"
+      },
       "hooks": {
         "UserPromptSubmit": [
           {

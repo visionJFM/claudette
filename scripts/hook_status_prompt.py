@@ -31,6 +31,7 @@ def _index(to_context):
     commands, then the in-context-only ones behind a separator whose wording also
     teaches that ".." works on every command above it."""
     import dot_common as dc
+    import dot_level
     import dot_registry as dr
     free = sorted((e for e in dr.REGISTRY if e[4].get("free", True)),
                   key=lambda e: e[0][0])
@@ -48,15 +49,21 @@ def _index(to_context):
 
     w = max(len(e[2]) for e in dr.REGISTRY)
     out = ["%s.%s %s— %s%s" % (dc.ACT, dc.R, dc.TIME, title, dc.R)]
-    out += ["   %s%-*s%s %s— %s%s" % (dc.ACT, w, e[2], dc.R, dc.TIME, help_of(e), dc.R)
+    # The indent carries dot_level's mark ("   " when nothing is restricted).
+    out += ["%s%s%-*s%s %s— %s%s" % (dot_level.index_mark(e), dc.ACT, w, e[2], dc.R,
+                                    dc.TIME, help_of(e), dc.R)
             for e in free]
     if ctx:
         out.append("   %s%s%s" % (dc.TIME, sep, dc.R))
-        out += ["   %s%-*s%s %s— %s%s" % (dc.ACT, w, e[2], dc.R, dc.TIME, help_of(e), dc.R)
+        out += ["%s%s%-*s%s %s— %s%s" % (dot_level.index_mark(e), dc.ACT, w, e[2], dc.R,
+                                        dc.TIME, help_of(e), dc.R)
                 for e in ctx]
     # The one argument every command takes (dc.HELP), said once for all of them.
     out.append("%sAdd %s%s %sto any command for its usage — %s.sess ?%s"
                % (dc.TIME, dc.R + dc.ACT, dc.HELP, dc.R + dc.TIME, dc.R + dc.ACT, dc.R))
+    foot = dot_level.index_footer()
+    if foot:
+        out.append(foot)
     if to_context:
         dc.emit_context_block(out, ".")
     else:
@@ -82,6 +89,16 @@ if prompt[:1] in (".", "…"):
             name = m.entry[0][0]
             dc.TAIL = m.tail          # "?" = help: the emitters drop ESCAPE_HINT
             try:
+                import dot_level
+                stop = dot_level.command_refusal(m.entry)
+                if stop:
+                    # Refused before the handler is imported: a blocked command
+                    # reads nothing. Same channel as the command would have used.
+                    if m.to_context:
+                        dc.emit_context_block(stop, "." + name)
+                    else:
+                        dc.emit_block(stop)
+                    sys.exit(0)
                 mod = __import__(m.entry[1])
                 mod.handle(data, m.tail, m.to_context)
             except Exception as e:
